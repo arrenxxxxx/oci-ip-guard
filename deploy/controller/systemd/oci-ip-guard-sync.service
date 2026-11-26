@@ -1,0 +1,11 @@
+[Unit]
+Description=Sync OCI public IP bindings into the IP Guard controller
+
+[Service]
+Type=oneshot
+EnvironmentFile=%h/.config/oci-ip-guard-sync/deploy.conf
+Environment=PYTHONPATH=%h/.local/share/oci-ip-guard-sync/sdk PYTHONDONTWRITEBYTECODE=1
+ExecStart=/usr/bin/python3 %h/.local/share/oci-ip-guard-sync/sync-oci-ips.py --compose ${IP_GUARD_COMPOSE} --apply
+UMask=0077
+NoNewPrivileges=yes
+TimeoutStartSec=6min

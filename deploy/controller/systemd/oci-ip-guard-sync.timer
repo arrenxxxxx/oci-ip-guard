@@ -1,0 +1,10 @@
+[Unit]
+Description=Check OCI public IP bindings every minute
+
+[Timer]
+OnStartupSec=30s
+OnUnitInactiveSec=60s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

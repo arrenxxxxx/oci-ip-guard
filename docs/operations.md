@@ -27,6 +27,14 @@
 
 SQLite 数据在 `deploy/controller/data/guard.db`，保存事件、通知重试、当前入口和切换时间。不要在有未确认 DNS 写入时删库；先确认实际 DNS，再运行 reconcile，重新等待健康样本与冷却。飞书和 Telegram 失败独立重试，日志不打印 Token 或 Webhook。
 
+### 从 OCI 同步备用入口
+
+适用于通过 `image` 部署控制器的 OCI Linux 实例。将实例单独加入 IAM 动态组，给实例身份授予 `inspect private-ips` 和 `read public-ips`。策略可限定区域，并分别限定 `ListPrivateIps` 和 `GetPublicIpByPrivateIpId`。更换备用线路时，先在 OCI 控制台将新公网 IP 绑定到 `SOURCE_IPS` 中已有的备用私网地址。
+
+在服务器的独立 Python 环境安装 `deploy/controller/requirements-oci-sync.txt`，然后用该环境运行 `deploy/controller/sync-oci-ips.py --compose /path/to/compose.yaml`。默认只读，返回 `in_sync` 表示绑定一致，返回 `validated` 表示已验证变更。确认 IAM 和结果正常后，加 `--apply` 才会更新 `.env` 中的 `ENTRY_IPS`，并用现有镜像重新创建控制器。操作沿用 `SOURCE_IPS` 的顺序与现有数据卷。未完成绑定、活动入口有变化或探测未通过时，脚本退出并记录原因。
+
+每分钟巡检可使用随仓库提供的 `systemd/oci-ip-guard-sync.*` 样例。将脚本和 SDK 依赖分别放在 `~/.local/share/oci-ip-guard-sync/` 和它的 `sdk/` 子目录，在 `~/.config/oci-ip-guard-sync/deploy.conf` 写入 `IP_GUARD_COMPOSE=/path/to/compose.yaml`，把两个单元复制到 `~/.config/systemd/user/`。执行 `systemctl --user daemon-reload` 后启用 `oci-ip-guard-sync.timer`。要在退出 SSH 后继续运行，需要该用户开启 lingering。用 `journalctl --user -u oci-ip-guard-sync.service` 查看同步结果，Grafana 会从现有 Prometheus 指标读取新入口。
+
 单次目标失败保留在成功比例分母中；本地地址不存在、DNS 解析异常属于系统异常，整轮不参与决策。探测长时间未完成会触发本地心跳过期告警并禁止切换。默认两个海外 TCP 对照点是 1.1.1.1:443 和 8.8.8.8:443，使用默认出口。
 
 ## Prometheus / Grafana（可选）
@@ -82,3 +90,4 @@ Docker 日志轮转为 3 × 10MB。SQLite 事件保留历史，按需求监控�
 Telegram、飞书使用现有事件队列独立重试；Grafana 可使用 `monitoring/alerts.yaml` 的分类型规则和事件计数。Grafana 规则保留事件类型，但原/新 IP 与详细结果以本地事件及直接渠道通知为准；计数告警不是逐事件消息队列，稀疏抓取可能漏掉瞬时增量。`TELEGRAM_VIA_GRAFANA=true` 只标记外部已配置，不会替你创建联系点或路由。
 
 模拟模式与切换不可用规则会主动暴露状态，避免长期误以为容灾生效。若有意长期模拟，可在监控平台对对应实例的模拟提醒设置静默；不要把自动切换不可用告警一并禁用。
+
