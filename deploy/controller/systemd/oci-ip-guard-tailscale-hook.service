@@ -1,0 +1,29 @@
+[Unit]
+Description=Apply OCI IP Guard switch webhooks to Tailscale static endpoints
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Root is needed by default to replace the config and restart tailscaled.
+# For a custom config directory, update both --config and ReadWritePaths.
+# Use an ExecStart override to add an IP allowlist, --dry-run or --no-fallback-restart.
+# For optional UDP policy routing, reset ExecStart in a drop-in and use:
+# ExecStart=/usr/bin/python3 /usr/local/lib/oci-ip-guard/tailscale-hook.py --secret-file /etc/oci-ip-guard/tailscale-hook.secret --env-file /path/to/controller/.env --route-table 200
+ExecStart=/usr/bin/python3 /usr/local/lib/oci-ip-guard/tailscale-hook.py --secret-file /etc/oci-ip-guard/tailscale-hook.secret
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/bin
+Restart=on-failure
+RestartSec=5s
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/etc/tailscale
+ProtectHome=read-only
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target

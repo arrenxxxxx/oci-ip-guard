@@ -5,25 +5,32 @@ import sqlite3
 import threading
 import time
 from .cloudflare import DNSWriteBlocked
-from .common import (IPS, PORT, MONITOR_ID, FRESH, MAX_SAMPLE_AGE, COOLDOWN,
+from .common import (DOMAIN, IPS, PORT, MONITOR_ID, FRESH, MAX_SAMPLE_AGE, COOLDOWN,
                      INTERVAL, FAILURE_THRESHOLD, HEALTHY_THRESHOLD, FAILURE_RATIO, HEALTHY_RATIO)
 
 
+SWITCH_EVENTS = frozenset(('dns_switch', 'external_dns_change'))
+
+
 class Engine:
-    def __init__(self, path, dns, dry_run=True, channels=(), clock=time.time, mode=None):
+    def __init__(self, path, dns, dry_run=True, channels=(), clock=time.time, mode=None,
+                 hook_events=SWITCH_EVENTS, on_notify=None):
         self.clock, self.dns, self.dry_run = clock, dns, dry_run
         self.mode = mode
         self.config_error = mode.error if mode else ''
         self.channels = channels
+        self.hook_events, self.on_notify = hook_events, on_notify
         self.lock = threading.RLock()
         self.db = sqlite3.connect(path, check_same_thread=False, timeout=20)
         self.db.execute('PRAGMA journal_mode=WAL')
         self.db.executescript('''
             CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY, body TEXT);
-            CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, ts REAL, kind TEXT, message TEXT);
+            CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, ts REAL, kind TEXT, message TEXT, payload TEXT);
             CREATE TABLE IF NOT EXISTS outbox (event_id INTEGER, channel TEXT, attempts INTEGER DEFAULT 0,
                 next_at REAL DEFAULT 0, delivered INTEGER DEFAULT 0, PRIMARY KEY(event_id, channel));
         ''')
+        if 'payload' not in {column[1] for column in self.db.execute('PRAGMA table_info(events)')}:
+            self.db.execute('ALTER TABLE events ADD COLUMN payload TEXT')
         row = self.db.execute('SELECT body FROM state WHERE id=1').fetchone()
         self.s = json.loads(row[0]) if row else dict(current=None, last_report=0, observed=0,
             last_switch=0, last_plan=0, pending=None, blocked_pending=False, dns_ok=False,
@@ -50,19 +57,40 @@ class Engine:
         self.db.execute('INSERT OR REPLACE INTO state VALUES(1,?)', (json.dumps(self.s),))
         self.db.commit()
 
-    def event(self, kind, message):
-        cur = self.db.execute('INSERT INTO events(ts,kind,message) VALUES(?,?,?)',
-                              (self.clock(), kind, message))
-        for channel in self.channels:
-            self.db.execute('INSERT INTO outbox(event_id,channel) VALUES(?,?)', (cur.lastrowid, channel))
-        self.db.commit()
-        print(json.dumps(dict(ts=self.clock(), event=kind, message=message)), flush=True)
+    def event(self, kind, message, payload=None):
+        ts = self.clock() if payload is None else payload['ts']
+        notify_hook = (payload is not None and kind in SWITCH_EVENTS and
+                       kind in self.hook_events and 'switch_hook' in self.channels)
+        with self.db:
+            cur = self.db.execute('INSERT INTO events(ts,kind,message,payload) VALUES(?,?,?,?)',
+                                  (ts, kind, message, None if payload is None else json.dumps(payload)))
+            for channel in self.channels:
+                if channel == 'switch_hook':
+                    if not notify_hook:
+                        continue
+                    self.db.execute('UPDATE outbox SET delivered=1 WHERE channel=? AND delivered=0 AND event_id<?',
+                                    (channel, cur.lastrowid))
+                self.db.execute('INSERT INTO outbox(event_id,channel) VALUES(?,?)', (cur.lastrowid, channel))
+            if payload is not None:
+                self.save()  # Commit the DNS transition and its outbox together.
+        if notify_hook and self.on_notify:
+            self.on_notify()
+        print(json.dumps(dict(ts=ts, event=kind, message=message)), flush=True)
 
     def alarm(self, name, active, message):
         previous = self.s['alarm'].get(name, False)
         if active != previous:
             self.s['alarm'][name] = active
             self.event(name if active else 'recovery', message if active else name + ' recovered')
+
+    def record_switch(self, kind, message, previous, actual, ts, **updates):
+        before = self.s.copy()
+        self.s.update(current=actual, dns_ok=True, **updates)
+        try:
+            self.event(kind, message, dict(event=kind, domain=DOMAIN, from_ip=previous, to_ip=actual, ts=ts))
+        except sqlite3.Error:
+            self.s = before
+            raise
 
     def sync_dns(self):
         try:
@@ -78,19 +106,20 @@ class Engine:
             if actual not in IPS:
                 raise ValueError('unknown DNS target')
             pending = self.s['pending']
+            current = self.s['current']
             if pending:
                 if actual == pending['to']:
-                    self.s['switches'] += 1
-                    self.s['last_switch'] = max(self.clock(), pending['ts'])
-                    self.event('dns_switch', f"真实 DNS 切换成功：{pending['from']} -> {actual}；API 读回已确认。")
-                    self.s['pending'] = None
-                    self.s['blocked_pending'] = False
+                    ts = self.clock()
+                    self.record_switch('dns_switch', f"真实 DNS 切换成功：{pending['from']} -> {actual}；API 读回已确认。",
+                                       pending['from'], actual, ts, switches=self.s['switches'] + 1,
+                                       last_switch=max(ts, pending['ts']), pending=None, blocked_pending=False)
                 else:
                     self.s['blocked_pending'] = True
                     self.alarm('uncertain_dns_write', True, 'DNS 写入结果未确认；已禁止继续切换，请核对实际 DNS 后执行 reconcile。')
-            elif self.s['current'] and actual != self.s['current']:
-                self.s['last_switch'] = self.clock()
-                self.event('external_dns_change', f"{self.s['current']} -> {actual}; cooldown started")
+            elif current and actual != current:
+                ts = self.clock()
+                self.record_switch('external_dns_change', f'{current} -> {actual}; cooldown started',
+                                   current, actual, ts, last_switch=ts)
             self.s['current'] = actual
             self.s['dns_ok'] = True
             self.alarm('dns_error', False, '')
@@ -357,7 +386,7 @@ class Engine:
             for kind in ['dns_switch','dry_run_switch','dns_write_failed','switch_blocked']:
                 count = self.db.execute('SELECT COUNT(*) FROM events WHERE kind=?',(kind,)).fetchone()[0]
                 lines.append(f'oci_guard_events_total{{kind="{kind}"}} {count}')
-            for channel in ['feishu','telegram']:
+            for channel in ['feishu','telegram','switch_hook']:
                 configured = channel in self.channels or (channel == 'telegram' and os.environ.get('TELEGRAM_VIA_GRAFANA') == 'true')
                 lines.append(f'oci_guard_notification_configured{{channel="{channel}"}} {int(configured)}')
                 row = self.db.execute('SELECT COUNT(*),COALESCE(SUM(attempts),0) FROM outbox WHERE channel=? AND delivered=0',(channel,)).fetchone()

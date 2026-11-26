@@ -31,6 +31,8 @@
 
 通知异步发送并独立重试，不要求通知送达后才能切换。网络对照失败、映射未知、数据过期或全部入口异常时，只记录和告警。
 
+DNS 变更经读回确认后，可通过可选的[切换后 Webhook](docs/operations.md#切换后-webhookpost-switch-hook)联动宿主机 Tailscale 或其他接收端。
+
 **监控看板是可选项。** 不安装 Prometheus / Grafana 也能完成巡检、记录、告警和切换；需要图表时，再让 Prometheus 采集指标并导入 Grafana 看板。
 
 ## 快速开始

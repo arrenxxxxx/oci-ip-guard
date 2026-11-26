@@ -51,7 +51,7 @@ def handler_for(engine, report_key, admin_key, worker_health, probe_health=None)
             elif self.path in ['/status','/events'] and self.admin():
                 with engine.lock:
                     value = engine.status() if self.path == '/status' else [dict(zip(['id','ts','kind','message'], row))
-                        for row in engine.db.execute('SELECT * FROM events ORDER BY id DESC LIMIT 100')]
+                        for row in engine.db.execute('SELECT id,ts,kind,message FROM events ORDER BY id DESC LIMIT 100')]
                     self.respond(200, value)
             else:
                 self.respond(404, {'error':'not found'})
@@ -94,7 +94,9 @@ def main():
     mode = resolve_mode(os.environ)
     dry = mode.dry_run
     notifier = Notifier()
-    engine = Engine(os.environ.get('STATE_DB','/data/guard.db'),Cloudflare(dry),dry,notifier.channels,mode=mode)
+    hook_wake = threading.Event()
+    engine = Engine(os.environ.get('STATE_DB','/data/guard.db'),Cloudflare(dry),dry,notifier.channels,mode=mode,
+                    hook_events=notifier.hook_events,on_notify=hook_wake.set)
     engine.event('startup',engine.availability()['message'] +
                  ('；' + mode.error if mode.error else '') +
                  f'; mode={mode.name}; legacy_config={mode.legacy}; notification_channels={list(notifier.channels)}')
@@ -102,16 +104,27 @@ def main():
     engine.publish_status()
     health = [time.monotonic()]
     probe_health = [0.0]
+    chat_channels = tuple(channel for channel in notifier.channels if channel != 'switch_hook')
     def worker():
         while True:
             try:
                 engine.tick()
-                notifier.drain(engine)
+                notifier.drain(engine, chat_channels)
                 health[0] = time.monotonic()
             except Exception as error:
                 print('worker_error type='+type(error).__name__,flush=True)
             time.sleep(5)
     threading.Thread(target=worker,daemon=True).start()
+    def hook_worker():
+        while True:
+            hook_wake.clear()
+            try:
+                notifier.drain(engine, ('switch_hook',))
+            except Exception as error:
+                print('switch_hook_worker_error type='+type(error).__name__,flush=True)
+            hook_wake.wait(5)
+    if 'switch_hook' in notifier.channels:
+        threading.Thread(target=hook_worker,daemon=True).start()
     def probe_worker():
         while True:
             started = time.monotonic()

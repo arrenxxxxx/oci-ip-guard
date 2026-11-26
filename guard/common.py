@@ -46,17 +46,20 @@ def signature(secret, body):
     return hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
 
 
-def request(url, payload=None, headers=None, method=None):
+def http_opener():
     # Never inherit HTTP(S)_PROXY, and never forward credentials on redirects.
     class NoRedirect(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, *args, **kwargs):
             return None
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+
+
+def request(url, payload=None, headers=None, method=None):
     body = None if payload is None else json.dumps(payload).encode()
     req = urllib.request.Request(url, data=body, headers=headers or {}, method=method)
     if body is not None:
         req.add_header('Content-Type', 'application/json')
-    with opener.open(req, timeout=8) as response:
+    with http_opener().open(req, timeout=8) as response:
         return json.load(response)
 
 
