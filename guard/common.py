@@ -3,7 +3,27 @@ import hmac
 import ipaddress
 import json
 import os
+import re
 import urllib.request
+
+SWITCH_EVENTS = frozenset(('dns_switch', 'external_dns_change'))
+CREDENTIAL_NAMES = ('ADMIN_TOKEN', 'CF_API_TOKEN', 'FEISHU_WEBHOOK', 'FEISHU_SIGNING_SECRET',
+                    'TELEGRAM_BOT_TOKEN', 'SWITCH_HOOK_URL', 'SWITCH_HOOK_SECRET')
+CREDENTIAL_TEXT = re.compile(r'https?://[^\s<>"\'`，。；、！）】]+|\b[0-9]{5,}:[A-Za-z0-9_-]{20,}\b', re.I)
+
+
+def configured_credentials():
+    return tuple(value for name in CREDENTIAL_NAMES if len(value := os.environ.get(name, '')) >= 8)
+
+
+def redact_credentials(text, credentials):
+    text = '' if text is None else str(text)
+    if not credentials:
+        return CREDENTIAL_TEXT.sub('[已隐藏]', text)
+    patterns = [f'(?i:{CREDENTIAL_TEXT.pattern})',
+                *(re.escape(value) for value in sorted(credentials, key=len, reverse=True))]
+    return re.sub('|'.join(patterns), '[已隐藏]', text)
+
 
 def integer(name, default, minimum=1, maximum=86400):
     value = int(os.environ.get(name, str(default)))

@@ -5,10 +5,10 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from .cloudflare import Cloudflare
-from .common import secret, INTERVAL
+from .common import configured_credentials, redact_credentials, secret, INTERVAL
 from .probe import Prober
 from .engine import Engine
-from .notify import Notifier
+from .notify import MODE_LABELS, Notifier
 from .mode import resolve_mode
 
 
@@ -74,7 +74,9 @@ def handler_for(engine, report_key, admin_key, worker_health, probe_health=None)
                         result = engine.reconcile()
                     else:
                         with engine.lock:
-                            engine.event('notification_test','Operator requested notification test')
+                            mode = 'unconfigured' if engine.config_error else engine.availability()['mode']
+                            engine.event('notification_test', '已请求发送通知测试',
+                                         meta=dict(current=engine.s['current'], mode=mode))
                         result = 'queued'
                 else:
                     self.respond(401, {'error':'unauthorized'})
@@ -97,9 +99,9 @@ def main():
     hook_wake = threading.Event()
     engine = Engine(os.environ.get('STATE_DB','/data/guard.db'),Cloudflare(dry),dry,notifier.channels,mode=mode,
                     hook_events=notifier.hook_events,on_notify=hook_wake.set)
-    engine.event('startup',engine.availability()['message'] +
-                 ('；' + mode.error if mode.error else '') +
-                 f'; mode={mode.name}; legacy_config={mode.legacy}; notification_channels={list(notifier.channels)}')
+    notification_mode = 'unconfigured' if mode.error else mode.name
+    engine.event('startup', f'服务已启动，{MODE_LABELS[notification_mode]}',
+                 meta=dict(mode=notification_mode, channels=notifier.channels, config_hint=mode.error))
     engine.sync_dns()
     engine.publish_status()
     health = [time.monotonic()]
@@ -139,10 +141,12 @@ def main():
                     'mapping_ok':report['direct_ok'], 'internet_ok':report['internet_ok'],
                     'ratios':{ip:r['success_ratio'] for ip,r in report['samples'].items()}}),flush=True)
             except Exception as error:
+                error_type = type(error).__name__
                 with engine.lock:
-                    engine.alarm('probe_error', True, 'Local probe failed: '+type(error).__name__)
+                    engine.alarm('probe_error', True, '本地探测执行异常：' + error_type,
+                                 meta={'error_type': error_type})
                     engine.save()
-                print('probe_error type='+type(error).__name__,flush=True)
+                print('probe_error type='+error_type, flush=True)
             time.sleep(max(1, INTERVAL-(time.monotonic()-started)))
     threading.Thread(target=probe_worker,daemon=True).start()
     handler = handler_for(engine,None,admin_key,health,probe_health)
@@ -159,6 +163,6 @@ if __name__ == '__main__':
     try:
         main()
     except Exception as error:
-        detail = str(error) if isinstance(error, ValueError) else type(error).__name__
+        detail = redact_credentials(str(error), configured_credentials()) if isinstance(error, ValueError) else type(error).__name__
         print(json.dumps({'event':'startup_failed','message':'自动切换不可用', 'reason':detail}, ensure_ascii=False), flush=True)
         raise SystemExit(1)

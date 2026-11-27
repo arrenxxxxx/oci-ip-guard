@@ -6,10 +6,9 @@ import threading
 import time
 from .cloudflare import DNSWriteBlocked
 from .common import (DOMAIN, IPS, PORT, MONITOR_ID, FRESH, MAX_SAMPLE_AGE, COOLDOWN,
-                     INTERVAL, FAILURE_THRESHOLD, HEALTHY_THRESHOLD, FAILURE_RATIO, HEALTHY_RATIO)
-
-
-SWITCH_EVENTS = frozenset(('dns_switch', 'external_dns_change'))
+                     INTERVAL, FAILURE_THRESHOLD, HEALTHY_THRESHOLD, FAILURE_RATIO, HEALTHY_RATIO,
+                     SWITCH_EVENTS, configured_credentials, redact_credentials)
+from .notify import block_reason_labels, manual_result_label, recovery_label
 
 
 class Engine:
@@ -25,12 +24,16 @@ class Engine:
         self.db.execute('PRAGMA journal_mode=WAL')
         self.db.executescript('''
             CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY, body TEXT);
-            CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, ts REAL, kind TEXT, message TEXT, payload TEXT);
+            CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, ts REAL, kind TEXT, message TEXT,
+                payload TEXT, meta TEXT);
             CREATE TABLE IF NOT EXISTS outbox (event_id INTEGER, channel TEXT, attempts INTEGER DEFAULT 0,
                 next_at REAL DEFAULT 0, delivered INTEGER DEFAULT 0, PRIMARY KEY(event_id, channel));
         ''')
-        if 'payload' not in {column[1] for column in self.db.execute('PRAGMA table_info(events)')}:
+        columns = {column[1] for column in self.db.execute('PRAGMA table_info(events)')}
+        if 'payload' not in columns:
             self.db.execute('ALTER TABLE events ADD COLUMN payload TEXT')
+        if 'meta' not in columns:
+            self.db.execute('ALTER TABLE events ADD COLUMN meta TEXT')
         row = self.db.execute('SELECT body FROM state WHERE id=1').fetchone()
         self.s = json.loads(row[0]) if row else dict(current=None, last_report=0, observed=0,
             last_switch=0, last_plan=0, pending=None, blocked_pending=False, dns_ok=False,
@@ -57,13 +60,16 @@ class Engine:
         self.db.execute('INSERT OR REPLACE INTO state VALUES(1,?)', (json.dumps(self.s),))
         self.db.commit()
 
-    def event(self, kind, message, payload=None):
+    def event(self, kind, message, payload=None, meta=None):
         ts = self.clock() if payload is None else payload['ts']
         notify_hook = (payload is not None and kind in SWITCH_EVENTS and
                        kind in self.hook_events and 'switch_hook' in self.channels)
+        credentials = configured_credentials()
+        message = redact_credentials(message, credentials)
         with self.db:
-            cur = self.db.execute('INSERT INTO events(ts,kind,message,payload) VALUES(?,?,?,?)',
-                                  (ts, kind, message, None if payload is None else json.dumps(payload)))
+            cur = self.db.execute('INSERT INTO events(ts,kind,message,payload,meta) VALUES(?,?,?,?,?)',
+                                  (ts, kind, message, None if payload is None else json.dumps(payload),
+                                   None if meta is None else json.dumps(meta)))
             for channel in self.channels:
                 if channel == 'switch_hook':
                     if not notify_hook:
@@ -75,13 +81,17 @@ class Engine:
                 self.save()  # Commit the DNS transition and its outbox together.
         if notify_hook and self.on_notify:
             self.on_notify()
-        print(json.dumps(dict(ts=ts, event=kind, message=message)), flush=True)
+        print(json.dumps(dict(ts=ts, event=redact_credentials(kind, credentials), message=message),
+                         ensure_ascii=False), flush=True)
 
-    def alarm(self, name, active, message):
+    def alarm(self, name, active, message, meta=None):
         previous = self.s['alarm'].get(name, False)
         if active != previous:
             self.s['alarm'][name] = active
-            self.event(name if active else 'recovery', message if active else name + ' recovered')
+            if active:
+                self.event(name, message, meta=meta)
+            else:
+                self.event('recovery', recovery_label(name) + '已恢复', meta={'alarm': name})
 
     def record_switch(self, kind, message, previous, actual, ts, **updates):
         before = self.s.copy()
@@ -101,7 +111,8 @@ class Engine:
                     self.dns.preflight()
                     self.s['dns_record_ready'] = self.dns.record_ready is True
                 except Exception as error:
-                    self.s['preflight_error'] = str(error) if isinstance(error, ValueError) else '只读预检失败；检查 Cloudflare 凭据、权限和 API 连通性。'
+                    self.s['preflight_error'] = (redact_credentials(str(error), configured_credentials())
+                        if isinstance(error, ValueError) else '只读预检失败；检查 Cloudflare 凭据、权限和 API 连通性。')
             actual = self.dns.current()
             if actual not in IPS:
                 raise ValueError('unknown DNS target')
@@ -115,17 +126,19 @@ class Engine:
                                        last_switch=max(ts, pending['ts']), pending=None, blocked_pending=False)
                 else:
                     self.s['blocked_pending'] = True
-                    self.alarm('uncertain_dns_write', True, 'DNS 写入结果未确认；已禁止继续切换，请核对实际 DNS 后执行 reconcile。')
+                    self.alarm('uncertain_dns_write', True, 'DNS 写入结果待确认，已暂停自动切换',
+                               meta=dict(from_ip=pending['from'], to_ip=pending['to'], actual=actual))
             elif current and actual != current:
                 ts = self.clock()
-                self.record_switch('external_dns_change', f'{current} -> {actual}; cooldown started',
+                self.record_switch('external_dns_change', f'检测到外部 DNS 变更：{current} → {actual}，已进入冷却',
                                    current, actual, ts, last_switch=ts)
             self.s['current'] = actual
             self.s['dns_ok'] = True
             self.alarm('dns_error', False, '')
         except Exception as error:
             self.s['dns_ok'] = False
-            self.alarm('dns_error', True, 'DNS 只读检查失败，自动切换不可用；检查凭据和记录配置：' + type(error).__name__)
+            error_type = type(error).__name__
+            self.alarm('dns_error', True, 'Cloudflare 读取失败：' + error_type, meta={'error_type': error_type})
         self.save()
 
     def validate(self, report):
@@ -167,8 +180,8 @@ class Engine:
                           internet_ok=report['internet_ok'], direct_ok=report['direct_ok'])
             valid = report['internet_ok'] and report['direct_ok']
             self.alarm('monitor_offline', False, '')
-            self.alarm('monitor_internet', not report['internet_ok'], '默认出口控制探测失败，自动切换不可用；DNS 未修改，请检查出口连通性。')
-            self.alarm('unsafe_route', not report['direct_ok'], '公网/私网源地址映射未验证，自动切换不可用；DNS 未修改，请检查地址顺序和回显链路。')
+            self.alarm('monitor_internet', not report['internet_ok'], '默认出口外网探测失败', meta={})
+            self.alarm('unsafe_route', not report['direct_ok'], '源 IP 映射校验未通过', meta={})
             for ip, result in report['samples'].items():
                 previous = self.s['samples'].get(ip, {})
                 consecutive = valid and old_valid and INTERVAL * 0.75 <= gap <= INTERVAL * 1.5
@@ -183,9 +196,12 @@ class Engine:
                         self.s['failures'][ip] += 1
                     if result['up'] or fail >= FAILURE_THRESHOLD:
                         self.alarm('ip_' + ip, not result['up'],
-                                   ip + f' 区域成功率 {result["success_ratio"]:.0%} 连续 {FAILURE_THRESHOLD} 轮低于 {FAILURE_RATIO:.0%}；仅为故障检测，不代表 DNS 已切换。' + (' 模拟模式：故障时不会修改 DNS。' if self.dry_run else ' 请查看后续切换执行结果。'))
+                                   f'入口 {ip} 的探测成功率为 {result["success_ratio"]:.0%}，'
+                                   f'连续 {fail} 轮低于 {FAILURE_RATIO:.0%}',
+                                   meta=dict(current=self.s['current'], dry_run=self.dry_run,
+                                             success_ratio=result['success_ratio'], failures=fail, failure_ratio=FAILURE_RATIO))
             self.alarm('all_down', valid and all(v['success_ratio'] < FAILURE_RATIO for v in report['samples'].values()),
-                       '全部入口不可用，没有健康备用 IP；自动切换不可用，DNS 未修改。')
+                       '全部入口异常，无可用健康备用', meta={'current': self.s['current']})
             self.save()  # Persist observation/replay boundary before any external side effect.
             self.sync_dns()
             result = self.decide()
@@ -203,12 +219,18 @@ class Engine:
         if fault or target is not None:
             reasons = self.availability()['reasons']
             explanation = '; '.join(r['message'] for r in reasons)
+            codes = [r['code'] for r in reasons]
+            if self.s['samples'].keys() != set(IPS) and 'sample_stale' not in codes:
+                codes.append('sample_stale')
             if result == 'no_healthy_backup' and target is not None:
                 explanation = f'请求的备用 IP {target} 尚未达到连续健康轮次；检查该入口并等待健康阈值。'
+                codes = ['target_health']
             explanation = explanation or result
             key = result + ':' + explanation
             if self.s.get('last_blocked') != key:
-                self.event('switch_blocked', '自动切换受保护条件阻止；本次未发起新的 DNS 写入（如有 pending，实际记录仍需核对）：' + explanation)
+                summary = '、'.join(block_reason_labels(codes)) or '保护条件未满足'
+                self.event('switch_blocked', '自动切换已拦截：' + summary,
+                           meta=dict(current=current, target=target, reasons=codes))
                 self.s['last_blocked'] = key
         return result
 
@@ -241,7 +263,8 @@ class Engine:
             return self.blocked('no_healthy_backup', target)
         if self.dry_run:
             if self.clock()-self.s['last_plan'] >= COOLDOWN:
-                self.event('dry_run_switch', f'检测到切换条件，但当前为模拟模式，DNS 未修改：{current} -> {target}（计划）。')
+                self.event('dry_run_switch', f'检测到切换条件，但当前为模拟模式，DNS 未修改：{current} → {target}',
+                           meta=dict(from_ip=current, to_ip=target))
                 self.s['last_plan'] = self.clock()
             return 'dry_run'
         self.s['last_blocked'] = None
@@ -249,16 +272,20 @@ class Engine:
         self.save()  # Crash-safe intent; never blindly repeat an uncertain PATCH.
         try:
             self.dns.switch(current, target, before_write=lambda: self.before_write(current, target))
-        except DNSWriteBlocked as error:
+        except DNSWriteBlocked:
             self.s['pending'] = None
             self.s['blocked_pending'] = False
             self.s['dns_record_ready'] = False
-            self.event('switch_blocked', '自动切换受写入前检查阻止；DNS 未修改：' + str(error))
+            code = 'sample_stale' if not self.valid() else 'prewrite'
+            self.event('switch_blocked', '自动切换已拦截：' + block_reason_labels([code])[0],
+                       meta=dict(current=current, target=target, reasons=[code]))
             self.save()
             self.sync_dns()
             return 'inhibited'
         except Exception as error:
-            self.event('dns_write_failed', f'DNS 写入失败或结果不确定：{current} -> {target}；{type(error).__name__}。等待读回验证，禁止盲目重试。')
+            error_type = type(error).__name__
+            self.event('dns_write_failed', f'DNS 写入失败或结果不确定：{current} → {target}（{error_type}）',
+                       meta=dict(from_ip=current, to_ip=target, error_type=error_type))
         self.sync_dns()
         return 'switch_confirmed' if self.s['pending'] is None else 'pending_reconciliation'
 
@@ -266,7 +293,8 @@ class Engine:
         with self.lock:
             self.sync_dns()
             result = self.decide(target)
-            self.event('manual_request', f'{target}: {result}')
+            self.event('manual_request', f'手动切换至 {target}：{manual_result_label(result)}',
+                       meta=dict(target=target, result=result))
             self.save()
             return result
 
@@ -280,7 +308,8 @@ class Engine:
             self.s['last_switch'] = self.clock()
             self.s['samples'] = {}
             self.alarm('uncertain_dns_write', False, '')
-            self.event('reconcile', 'Operator accepted current DNS; fresh samples and cooldown required')
+            self.event('reconcile', '已确认当前 DNS，解除写入锁并进入冷却',
+                       meta={'current': self.s['current']})
             self.save()
             return 'reconciled'
 
@@ -288,7 +317,7 @@ class Engine:
         with self.lock:
             baseline = self.s['observed'] or self.s['started']
             offline = self.clock()-baseline > FRESH
-            self.alarm('monitor_offline', offline, '本机探测心跳/样本已过期；自动切换不可用，DNS 未修改，请检查探测线程。')
+            self.alarm('monitor_offline', offline, '本地探测心跳中断', meta={})
             if offline:
                 for v in self.s['samples'].values():
                     v['good'] = v['fail'] = 0
