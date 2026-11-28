@@ -5,69 +5,86 @@ groups:
         expr: up{job="oci-ip-guard"} == 0
         for: 2m
         labels: {severity: critical}
-        annotations: {summary: 'OCI IP Guard controller unavailable'}
+        annotations:
+          summary: '控制器监控指标采集失败'
+          description: '运行 ./ip-guard logs 查看控制器日志。'
       - alert: OciGuardLocalProbeOffline
         expr: oci_guard_monitor_online == 0
         for: 1m
         labels: {severity: critical}
-        annotations: {summary: 'Local probe heartbeat expired; switching inhibited'}
+        annotations:
+          summary: '本地探测心跳中断'
+          description: '自动切换已暂停，请运行 ./ip-guard logs 查看探测日志。'
       - alert: OciGuardUnsafeProbe
         expr: oci_guard_source_mapping_verified == 0 or oci_guard_internet_up == 0
         for: 2m
         labels: {severity: warning}
-        annotations: {summary: 'Source-IP mapping or default-egress controls failed'}
+        annotations:
+          summary: '源 IP 校验或默认出口探测失败'
+          description: '运行 ./ip-guard status 查看失败项。'
       - alert: OciGuardNotificationFailure
         expr: oci_guard_notification_retry_attempts > 0
         for: 2m
         labels: {severity: warning}
-        annotations: {summary: 'Notification delivery is retrying'}
+        annotations:
+          summary: '通知发送失败，正在重试'
+          description: '运行 ./ip-guard logs 查看发送错误。'
       - alert: OciGuardDnsError
         expr: oci_guard_dns_read_ok == 0 or oci_guard_pending_dns_write == 1
         for: 1m
         labels: {severity: critical}
-        annotations: {summary: 'DNS read failed or write requires reconciliation'}
+        annotations:
+          summary: 'DNS 读取失败或写入待确认'
+          description: '运行 ./ip-guard status 查看读取和写入状态。'
       - alert: OciGuardSimulationMode
         expr: oci_guard_mode_simulate == 1
         for: 5m
         labels: {severity: warning}
         annotations:
-          summary: '模拟模式：故障时不会修改 DNS'
-          description: '该实例运行模拟观察模式。容器健康和普通故障告警不表示自动切换已启用。'
+          summary: '控制器正在模拟运行，DNS 未修改'
+          description: '故障时只记录切换建议。'
       - alert: OciGuardAutoSwitchUnavailable
         expr: oci_guard_mode_live == 1 and oci_guard_auto_switch_available == 0
         for: 2m
         labels: {severity: critical}
         annotations:
           summary: '自动切换不可用'
-          description: '真实模式当前不满足保护条件；查看 auto_switch.reasons 与 oci_guard_auto_switch_blocked，不要据容器 healthy 判断容灾可用。'
+          description: '运行 ./ip-guard status 查看拦截原因。'
       - alert: OciGuardSwitchProtection
         expr: oci_guard_auto_switch_blocked == 1
         for: 2m
         labels: {severity: warning}
         annotations:
-          summary: '自动切换保护条件：{{ $labels.reason }}'
-          description: '查看该实例 status 中的原因和修复说明。保护条件不会因告警送达而解除。'
+          summary: '自动切换受保护条件限制'
+          description: '运行 ./ip-guard status 查看处理建议。'
       - alert: OciGuardSimulatedFailover
         expr: increase(oci_guard_events_total{kind="dry_run_switch"}[5m]) > 0
         labels: {severity: warning}
         annotations:
-          summary: '检测到切换条件，但当前为模拟模式，DNS 未修改'
-          description: '这是模拟建议，不是实际切换成功。原 IP 和建议 IP 见 events。'
+          summary: '已生成模拟切换建议，DNS 未修改'
+          description: '运行 ./ip-guard events 查看原 IP 和建议 IP。'
       - alert: OciGuardDnsSwitchConfirmed
         expr: increase(oci_guard_events_total{kind="dns_switch"}[5m]) > 0
         labels: {severity: info}
         annotations:
-          summary: 'DNS 自动切换成功，读回已确认'
-          description: '原 IP、新 IP 和执行结果见 events 或直接 Telegram / 飞书通知。'
+          summary: 'DNS 已切换，新 IP 已确认'
+          description: '运行 ./ip-guard events 查看切换前后的 IP。'
       - alert: OciGuardDnsWriteFailed
         expr: increase(oci_guard_events_total{kind="dns_write_failed"}[5m]) > 0
         labels: {severity: critical}
         annotations:
-          summary: 'DNS 写入失败或结果不确定'
-          description: '核对实际 DNS 和 pending 状态；超时不代表服务端未执行，不要盲目重试。'
+          summary: 'DNS 写入失败或结果待确认'
+          description: '核对实际 DNS 记录，若写入仍待确认，再运行 ./ip-guard reconcile。'
       - alert: OciGuardFailoverBlocked
         expr: increase(oci_guard_events_total{kind="switch_blocked"}[5m]) > 0
         labels: {severity: warning}
         annotations:
-          summary: '故障切换受到保护条件阻止'
-          description: '本次未发起新的 DNS 写入；若有 pending，实际记录仍需核对。查看 events 中原因，普通故障告警不是切换成功通知。'
+          summary: '本次故障切换已拦截'
+          description: '运行 ./ip-guard events 查看拦截原因。'
+      - alert: OciGuardEntryIpFault
+        expr: oci_guard_ip_fault == 1
+        for: 0m
+        labels: {severity: warning}
+        annotations:
+          summary: '入口 {{ $labels.ip }} 线路异常'
+          description: '该入口探测成功率连续低于阈值，可运行 ./ip-guard status 查看当前入口与备用状态。'

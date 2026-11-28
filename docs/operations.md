@@ -43,6 +43,8 @@ SQLite 数据在 `deploy/controller/data/guard.db`，保存事件、通知重试
 
 将 `monitoring/prometheus-job.yaml` 的 scrape job 合入已有 Prometheus，把目标替换为服务器私网 IP:8765。若主机防火墙拒绝 Docker 到宿主机访问，应仅放行监控网桥到所选私网监听地址的 TCP 8765，并按现有防火墙管理方式持久化；不要对公网放行。Docker host 模式不会提供 `controller` 或 `oci-ip-guard` 容器 DNS 别名。导入 `monitoring/dashboard.json`，其数据源 UID 默认为 `prometheus`，按已有环境调整。可选规则在 `monitoring/alerts.yaml`；已有 Grafana Telegram 联系点需要配置相应告警规则和路由。
 
+使用 Grafana 转发到 Telegram 时，将 [`monitoring/grafana-telegram-template.tmpl`](../monitoring/grafana-telegram-template.tmpl) 的完整内容粘贴到 **Grafana → Alerting → Contact points → Telegram → Message**，将 **Parse mode** 设为 `HTML`，勾选 **Disable web page preview**（`disable_web_page_preview: true`）。模板也可用于其他服务的 `summary` 和 `description` 告警，支持通过 `dashboard_url` 注解添加看板链接。聚合通知过长时，消息会提示到 Grafana 查看其余告警。
+
 看板顶部优先显示「DNS 自动切换实际状态」：绿色为已启用，橙色为模拟观察（不会修改 DNS），红色为不可用；无数据明确显示「无当前数据，不能判断」。另列控制器线程、有效探测、DNS 记录校验与阻止原因，避免把存活与容灾能力混淆。每个实例保留独立标签，多个控制器不要混合解读。
 
 关键指标：

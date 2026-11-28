@@ -1,0 +1,94 @@
+{{- /* 按转义后字节数限制消息，避免 Grafana 截断 HTML 标签或实体。 */ -}}
+{{- $limit := 4000 -}}
+{{- $message := "" -}}
+{{- $omitted := false -}}
+{{- $webURL := `(?i)^https?://[^/?#[:space:]<>"']+[^[:space:]<>"']*$` -}}
+{{- range .Alerts -}}
+  {{- $heading := "🚨 <b>监控告警</b>" -}}
+  {{- if eq .Status "resolved" -}}
+    {{- $heading = "✅ <b>已恢复正常</b>" -}}
+  {{- else if and (eq .Status "firing") (eq .Labels.severity "info") -}}
+    {{- $heading = "✅ <b>事件通知</b>" -}}
+  {{- else if and (eq .Status "firing") (eq .Labels.severity "warning") -}}
+    {{- $heading = "⚠️ <b>监控提醒</b>" -}}
+  {{- end -}}
+  {{- $notice := printf "%s\n<b>%s</b>" $heading (.Labels.alertname | html) -}}
+  {{- if and .Annotations.summary (ne .Annotations.summary .Labels.alertname) -}}
+    {{- $summary := .Annotations.summary | html -}}
+    {{- if eq .Status "resolved" -}}
+      {{- $summary = printf "<b>原告警</b>：%s" $summary -}}
+    {{- end -}}
+    {{- $notice = printf "%s\n%s" $notice $summary -}}
+  {{- end -}}
+  {{- with .Labels.ip -}}
+    {{- $notice = printf "%s\n<b>入口 IP</b>：<code>%s</code>" $notice (. | html) -}}
+  {{- end -}}
+  {{- with .Labels.reason -}}
+    {{- $reason := . -}}
+    {{- if eq . "configuration" -}}
+      {{- $reason = "运行模式未配置或未确认" -}}
+    {{- else if eq . "dns_read" -}}
+      {{- $reason = "Cloudflare 记录读取失败" -}}
+    {{- else if eq . "dns_record" -}}
+      {{- $reason = "DNS 记录未通过校验" -}}
+    {{- else if eq . "pending_write" -}}
+      {{- $reason = "存在待确认的 DNS 写入" -}}
+    {{- else if eq . "sample_stale" -}}
+      {{- $reason = "探测样本未就绪或已过期" -}}
+    {{- else if eq . "source_mapping" -}}
+      {{- $reason = "源 IP 映射未通过校验" -}}
+    {{- else if eq . "internet" -}}
+      {{- $reason = "默认出口外网探测失败" -}}
+    {{- else if eq . "cooldown" -}}
+      {{- $reason = "切换冷却期未结束" -}}
+    {{- else if eq . "healthy_backup" -}}
+      {{- $reason = "暂无连续健康的备用 IP" -}}
+    {{- end -}}
+    {{- $notice = printf "%s\n<b>触发原因</b>：%s" $notice ($reason | html) -}}
+  {{- end -}}
+  {{- with .Labels.channel -}}
+    {{- $channel := . -}}
+    {{- if eq . "feishu" -}}
+      {{- $channel = "飞书" -}}
+    {{- else if eq . "telegram" -}}
+      {{- $channel = "Telegram" -}}
+    {{- else if eq . "switch_hook" -}}
+      {{- $channel = "切换后 Hook" -}}
+    {{- end -}}
+    {{- $notice = printf "%s\n<b>通知渠道</b>：%s" $notice ($channel | html) -}}
+  {{- end -}}
+  {{- if and (eq .Status "firing") .Annotations.description -}}
+    {{- $notice = printf "%s\n💡 %s" $notice (.Annotations.description | html) -}}
+  {{- end -}}
+  {{- $timeLabel := "触发时间" -}}
+  {{- $time := .StartsAt -}}
+  {{- if eq .Status "resolved" -}}
+    {{- $timeLabel = "恢复时间" -}}
+    {{- $time = .EndsAt -}}
+  {{- end -}}
+  {{- $timeLine := printf "<b>%s</b>：%s" $timeLabel ($time | tz "Asia/Shanghai" | date "2006-01-02 15:04:05 (-07:00)" | html) -}}
+  {{- $notice = printf "%s\n%s" $notice $timeLine -}}
+  {{- $dashboard := .Annotations.dashboard_url -}}
+  {{- if not (match $webURL $dashboard) -}}
+    {{- $dashboard = .DashboardURL -}}
+  {{- end -}}
+  {{- if match $webURL $dashboard -}}
+    {{- $notice = printf "%s\n<a href=\"%s\">查看监控看板</a>" $notice ($dashboard | html) -}}
+  {{- end -}}
+  {{- if gt (len $notice) $limit -}}
+    {{- $notice = printf "%s\n<b>%s</b>\n%s\n详情请在 Grafana 查看。" $heading (printf "%.160s" .Labels.alertname | html) $timeLine -}}
+  {{- end -}}
+  {{- $next := $notice -}}
+  {{- if $message -}}
+    {{- $next = printf "%s\n\n%s" $message $notice -}}
+  {{- end -}}
+  {{- if le (len $next) $limit -}}
+    {{- $message = $next -}}
+  {{- else -}}
+    {{- $omitted = true -}}
+  {{- end -}}
+{{- end -}}
+{{- $message -}}
+{{- if $omitted -}}
+  {{- printf "\n\n更多告警请在 Grafana 查看。" -}}
+{{- end -}}
